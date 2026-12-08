@@ -1,0 +1,66 @@
+:root {
+  color-scheme: dark;
+  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+  background: #0c0f14;
+  color: #d7dde6;
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; }
+
+button, select, input {
+  font: inherit;
+  color: inherit;
+  background: #161c27;
+  border: 1px solid #2c3648;
+  border-radius: 4px;
+  padding: 0.4rem 0.7rem;
+}
+
+button { cursor: pointer; margin: 0 0.35rem 0.35rem 0; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.app { min-height: 100vh; display: flex; flex-direction: column; }
+
+.banner {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 0.55rem 1rem;
+  background: #3a2a08;
+  color: #ffd27a;
+  letter-spacing: 0.04em;
+  font-weight: 700;
+}
+
+.header, .tabs, main { padding: 0.8rem 1rem; }
+
+.header { display: flex; justify-content: space-between; gap: 1rem; flex-wrap: wrap; border-bottom: 1px solid #222a38; }
+.header h1 { margin: 0; font-size: 1.15rem; }
+.meta { color: #8ea0b8; font-variant-numeric: tabular-nums; }
+.controls { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+
+.tabs { display: flex; gap: 0.4rem; flex-wrap: wrap; }
+.tabs button[aria-pressed="true"] { background: #243044; border-color: #6ea8fe; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.6rem; }
+.card, table { background: #121821; border: 1px solid #222a38; }
+.card { padding: 0.7rem 0.8rem; }
+.card span { display: block; color: #8ea0b8; font-size: 0.78rem; }
+.card strong { font-variant-numeric: tabular-nums; font-size: 1.15rem; }
+
+.table-wrap { overflow-x: auto; max-width: 100%; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid #222a38; font-size: 0.86rem; white-space: nowrap; }
+.note { color: #8ea0b8; }
+.warn { color: #ffb4a8; }
+.ok { color: #9ddeaf; }
+
+pre {
+  white-space: pre-wrap;
+  background: #10151d;
+  border: 1px solid #222a38;
+  padding: 0.8rem;
+  overflow: auto;
+}
