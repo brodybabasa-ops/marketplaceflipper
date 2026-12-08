@@ -9,6 +9,8 @@ import {
   loadSnapshot,
   runReference,
   saveConfig,
+  setMode,
+  startSignIn,
   type Snapshot,
 } from "./api";
 
@@ -17,7 +19,7 @@ type Tab = (typeof TABS)[number];
 
 export function App() {
   const [snap, setSnap] = useState<Snapshot | null>(null);
-  const [tab, setTab] = useState<Tab>("Performance");
+  const [tab, setTab] = useState<Tab>("Scanner");
   const [error, setError] = useState("");
   const [journal, setJournal] = useState<Array<Record<string, unknown>>>([]);
   const [research, setResearch] = useState<Record<string, unknown> | null>(null);
@@ -87,6 +89,7 @@ export function App() {
             {snap.halt_reason ? ` · ${snap.halt_reason}` : ""}
           </p>
           <p className="note">{snap.disclaimer} Profitability claim: false.</p>
+          <FeedLine snap={snap} onError={setError} onSnap={setSnap} />
         </div>
         <div className="controls">
           <button onClick={() => act("arm")}>Arm</button>
@@ -144,6 +147,64 @@ export function App() {
         {tab === "Logs" ? <Logs snap={snap} /> : null}
       </main>
     </div>
+  );
+}
+
+function FeedLine({
+  snap,
+  onError,
+  onSnap,
+}: {
+  snap: Snapshot;
+  onError: (message: string) => void;
+  onSnap: (snap: Snapshot) => void;
+}) {
+  const feed = snap.feed;
+  const age = feed?.quote_age_ms;
+  const ageText = age == null ? "no quote yet" : `quote age ${age} ms`;
+  const underlying = feed?.underlying;
+  const book = underlying ? `SPY ${(underlying.bid_ticks / 100).toFixed(2)} / ${(underlying.ask_ticks / 100).toFixed(2)}` : "SPY quote pending";
+  const reason = feed?.quotes_flowing
+    ? feed.disarm_reasons.join(", ") || "entries allowed when the session and quotes pass"
+    : feed?.auth_reason || "AUTH_REQUIRED";
+  return (
+    <p className={feed?.quotes_flowing ? "ok" : "warn"}>
+      {book}. {ageText}. {reason}. Orders stay virtual paper combos.
+      {feed?.authorize_url ? (
+        <>
+          {" "}
+          <a href={feed.authorize_url}>Sign in with Robinhood</a>
+        </>
+      ) : null}{" "}
+      <button
+        onClick={async () => {
+          onError("");
+          try {
+            const next = await setMode(snap.mode === "demo" ? "live" : "demo");
+            onSnap(next);
+          } catch (err) {
+            onError(err instanceof Error ? err.message : "mode rejected");
+          }
+        }}
+      >
+        {snap.mode === "demo" ? "Use live Robinhood data" : "Use demo feed"}
+      </button>
+      {snap.mode === "live" && !feed?.quotes_flowing ? (
+        <button
+          onClick={async () => {
+            onError("");
+            try {
+              const started = await startSignIn();
+              if (started.authorize_url) window.open(started.authorize_url, "_blank", "noopener");
+            } catch (err) {
+              onError(err instanceof Error ? err.message : "sign-in failed");
+            }
+          }}
+        >
+          Start Robinhood sign-in
+        </button>
+      ) : null}
+    </p>
   );
 }
 

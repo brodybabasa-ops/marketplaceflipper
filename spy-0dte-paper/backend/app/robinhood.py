@@ -35,6 +35,33 @@ REQUIRED_BENCHMARK_TOOLS = (
     "get_option_quotes",
 )
 
+
+def read_only_schemas(tools: list) -> dict[str, dict]:
+    """Keep allowlisted tool schemas. Mutation tools are dropped here."""
+    found: dict[str, dict] = {}
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if name not in READ_ONLY_TOOLS:
+            continue
+        schema = tool.get("inputSchema") or {}
+        found[str(name)] = schema if isinstance(schema, dict) else {}
+    return found
+
+
+def bind_arguments(schema: dict, values: dict) -> dict:
+    """Send only the arguments the discovered schema names. Otherwise fail closed."""
+    props = schema.get("properties") or {}
+    if not isinstance(props, dict):
+        raise McpError("schema_mismatch")
+    if any(key not in props for key in values):
+        raise McpError("schema_mismatch")
+    required = schema.get("required") or []
+    if any(name not in values for name in required):
+        raise McpError("schema_mismatch")
+    return dict(values)
+
 MUTATION_PREFIXES = (
     "place_",
     "review_",
@@ -173,14 +200,28 @@ def parse_instruments(payload: Any) -> list[dict]:
     return rows
 
 
+def _safe_option_quotes(payload: Any, receipt: datetime) -> list[dict]:
+    """Drop a malformed contract instead of inventing a price for it."""
+    body = unwrap(payload)
+    rows = []
+    for item in body.get("results") or []:
+        try:
+            rows.extend(parse_option_quotes({"results": [item]}, receipt))
+        except (McpError, ValueError, KeyError, TypeError):
+            continue
+    return rows
+
+
 def parse_option_quotes(payload: Any, receipt: datetime) -> list[dict]:
     body = unwrap(payload)
     rows = []
     for item in body.get("results") or []:
         quote = item.get("quote") or item
+        if not isinstance(quote, dict):
+            continue
         rows.append(
             {
-                "instrument_id": quote.get("instrument_id"),
+                "instrument_id": quote.get("instrument_id") or item.get("instrument_id"),
                 "bid_ticks": parse_exact_cent_ticks(quote.get("bid_price")),
                 "ask_ticks": parse_exact_cent_ticks(quote.get("ask_price")),
                 "bid_size": quote.get("bid_size"),
@@ -308,24 +349,41 @@ class RobinhoodReadOnlyClient:
         self._session_id: str | None = None
         self._ready = False
         self._rpc_id = 1
+        self.schemas: dict[str, dict] = {}
 
     def ensure_allowed(self, tool: str) -> None:
         if tool not in READ_ONLY_TOOLS:
             raise AllowlistRejected(tool)
+
+    async def discover_tools(self) -> dict[str, dict]:
+        """tools/list at runtime. The allowlist is applied to the result."""
+        if self.schemas and all(name in self.schemas for name in REQUIRED_BENCHMARK_TOOLS):
+            return self.schemas
+        if not self.token:
+            raise CredentialsMissing()
+        result = await self._rpc("tools/list", {})
+        tools = result.get("tools") if isinstance(result, dict) else None
+        found = read_only_schemas(tools or [])
+        missing = [name for name in REQUIRED_BENCHMARK_TOOLS if name not in found]
+        if missing:
+            raise McpError("schema_incomplete")
+        self.schemas = found
+        return found
 
     async def call(self, tool: str, arguments: dict) -> Any:
         # Allowlist before credentials and before any socket.
         self.ensure_allowed(tool)
         if not self.token:
             raise CredentialsMissing()
+        if tool not in self.schemas:
+            raise McpError("schema_not_discovered")
+        bound = bind_arguments(self.schemas[tool], arguments)
+        return await self._rpc("tools/call", {"name": tool, "arguments": bound})
+
+    async def _rpc(self, method: str, params: dict) -> Any:
         client = await self._http()
         await self._ensure_session(client)
-        payload = {
-            "jsonrpc": "2.0",
-            "id": self._rpc_id,
-            "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments},
-        }
+        payload = {"jsonrpc": "2.0", "id": self._rpc_id, "method": method, "params": params}
         self._rpc_id += 1
         response = await client.post(self.url, json=payload, headers=self._headers())
         if response.status_code == 429:
@@ -335,13 +393,18 @@ class RobinhoodReadOnlyClient:
         body = _parse_http_body(response)
         if "error" in body:
             raise McpError("rpc_error")
-        return _tool_payload(body.get("result"))
+        result = body.get("result")
+        if method == "tools/call":
+            return _tool_payload(result)
+        return result if isinstance(result, dict) else {}
 
     async def benchmark(self, now: datetime, *, session_open: bool) -> dict:
         if not self.token:
             return {"data_sufficient": False, "reasons": ["NO_CREDENTIALS"], "profitability_claim": False, "called_tools": []}
         called: list[str] = []
         try:
+            await self.discover_tools()
+            called.append("tools/list")
             equity_raw = await self.call("get_equity_quotes", {"symbols": ["SPY"]})
             called.append("get_equity_quotes")
             equity = parse_equity_quote(equity_raw, now)
@@ -445,6 +508,11 @@ class LivePoller:
         self.client = client
         self.engine = engine
         self.interval = 1.0
+        self._generation = 0
+        self._chain_id: str | None = None
+        self._instruments: list[dict] = []
+        self._instruments_at = 0.0
+        self._instrument_expiration: str | None = None
 
     async def run(self) -> None:
         import asyncio
@@ -469,27 +537,111 @@ class LivePoller:
 
     async def poll_once(self) -> None:
         # Local import avoids a cycle at module import.
+        from app.calendar_nyse import session_for
         from app.models import LegQuote, MarketSnapshot, UnderlyingQuote
 
         now = self.engine.clock.now_utc()
-        from app.calendar_nyse import session_for
-
         session = session_for(now, self.engine.config)
-        if session.closed or session.session_date is None:
-            self.engine.on_feed_disconnect()
-            return
+        await self.client.discover_tools()
         equity_raw = await self.client.call("get_equity_quotes", {"symbols": ["SPY"]})
         equity = parse_equity_quote(equity_raw, now)
+        age = None
+        if equity.get("source_time") is not None:
+            age = age_ms(equity["source_time"], equity["receipt_time"], now)
+        self.engine.last_underlying = {
+            "symbol": "SPY",
+            "bid_ticks": equity["bid_ticks"],
+            "ask_ticks": equity["ask_ticks"],
+            "source_time": None if equity["source_time"] is None else equity["source_time"].isoformat(),
+            "age_ms": age,
+        }
+        legs: list[LegQuote] = []
+        quotes: list[dict] = []
+        instruments: list[dict] = []
+        if session.session_date is not None:
+            instruments = await self._instruments_for(session.session_date.isoformat(), equity)
+            by_id = {row["id"]: row for row in instruments}
+            ids = list(by_id)
+            for start in range(0, len(ids), 20):
+                chunk = ids[start : start + 20]
+                if not chunk:
+                    continue
+                raw = await self.client.call("get_option_quotes", {"instrument_ids": chunk})
+                quotes.extend(_safe_option_quotes(raw, now))
+            for quote in quotes:
+                meta = by_id.get(quote["instrument_id"])
+                if meta is None or quote["source_time"] is None:
+                    continue
+                legs.append(
+                    LegQuote(
+                        instrument_id=quote["instrument_id"],
+                        strike_ticks=meta["strike_ticks"],
+                        right=meta["right"],
+                        bid_ticks=quote["bid_ticks"],
+                        ask_ticks=quote["ask_ticks"],
+                        bid_size=quote["bid_size"] if isinstance(quote["bid_size"], int) else None,
+                        ask_size=quote["ask_size"] if isinstance(quote["ask_size"], int) else None,
+                        source_time=quote["source_time"],
+                        receipt_time=now,
+                        expiration=session.session_date,
+                        multiplier=100,
+                    )
+                )
+        if equity["source_time"] is None:
+            self.engine.note_feed(connected=False, flowing=False, reason="MISSING_TIMESTAMP", age_ms=age)
+            return
+        self._generation += 1
+        snap = MarketSnapshot(
+            underlying=UnderlyingQuote(
+                symbol="SPY",
+                bid_ticks=equity["bid_ticks"],
+                ask_ticks=equity["ask_ticks"],
+                bid_size=equity["bid_size"] if isinstance(equity["bid_size"], int) else None,
+                ask_size=equity["ask_size"] if isinstance(equity["ask_size"], int) else None,
+                source_time=equity["source_time"],
+                receipt_time=now,
+            ),
+            legs=tuple(legs),
+            generation=self._generation,
+            source="robinhood",
+            label="LIVE",
+            receipt_time=now,
+        )
+        self.engine.ingest(snap)
+        report = assess_capability(
+            equity=equity,
+            chain={"multiplier": 100},
+            instruments=instruments,
+            option_quotes=quotes,
+            now=now,
+            session_open=session.in_regular_hours(now),
+        )
+        if not instruments:
+            report["reasons"] = list(dict.fromkeys([*report["reasons"], "NO_ACTIVE_0DTE"]))
+            report["data_sufficient"] = False
+        self.engine.apply_capability(report)
+        self.engine.note_feed(
+            connected=True,
+            flowing=True,
+            reason=None,
+            disarm=report["reasons"],
+            age_ms=age,
+        )
+
+    async def _instruments_for(self, expiration: str, equity: dict) -> list[dict]:
+        now_mono = self.engine.clock.now_mono()
+        if (
+            self._instruments
+            and self._instrument_expiration == expiration
+            and now_mono - self._instruments_at < 60
+        ):
+            return self._instruments
         chain = parse_chain(await self.client.call("get_option_chains", {"underlying_symbol": "SPY"}))
-        if session.session_date.isoformat() not in chain["expiration_dates"] and chain["expiration_dates"]:
-            # Still request that date; the venue will return an empty set if it is absent.
-            pass
+        self._chain_id = chain["id"]
         spot = (equity["bid_ticks"] + equity["ask_ticks"]) // 2
         center = int(round(spot / 100.0))
-        strikes = [center + offset for offset in range(-5, 6)]
-        instruments: list[dict] = []
-        expiration = session.session_date.isoformat()
-        for strike in strikes:
+        found: list[dict] = []
+        for strike in range(center - 5, center + 6):
             for right in ("call", "put"):
                 raw = await self.client.call(
                     "get_option_instruments",
@@ -502,53 +654,8 @@ class LivePoller:
                         "tradability": "tradable",
                     },
                 )
-                instruments.extend(parse_instruments(raw))
-        by_id = {row["id"]: row for row in instruments}
-        ids = list(by_id)
-        quotes: list[dict] = []
-        for start in range(0, len(ids), 20):
-            chunk = ids[start : start + 20]
-            if not chunk:
-                continue
-            raw = await self.client.call("get_option_quotes", {"instrument_ids": chunk})
-            quotes.extend(parse_option_quotes(raw, now))
-        legs = []
-        for quote in quotes:
-            meta = by_id.get(quote["instrument_id"])
-            if meta is None or quote["source_time"] is None:
-                continue
-            legs.append(
-                LegQuote(
-                    instrument_id=quote["instrument_id"],
-                    strike_ticks=meta["strike_ticks"],
-                    right=meta["right"],
-                    bid_ticks=quote["bid_ticks"],
-                    ask_ticks=quote["ask_ticks"],
-                    bid_size=quote["bid_size"] if isinstance(quote["bid_size"], int) else None,
-                    ask_size=quote["ask_size"] if isinstance(quote["ask_size"], int) else None,
-                    source_time=quote["source_time"],
-                    receipt_time=now,
-                    expiration=session.session_date,
-                    multiplier=100,
-                )
-            )
-        if equity["source_time"] is None or not legs:
-            self.engine.on_feed_disconnect()
-            return
-        snap = MarketSnapshot(
-            underlying=UnderlyingQuote(
-                symbol="SPY",
-                bid_ticks=equity["bid_ticks"],
-                ask_ticks=equity["ask_ticks"],
-                bid_size=equity["bid_size"] if isinstance(equity["bid_size"], int) else None,
-                ask_size=equity["ask_size"] if isinstance(equity["ask_size"], int) else None,
-                source_time=equity["source_time"],
-                receipt_time=now,
-            ),
-            legs=tuple(legs),
-            generation=int(self.engine.clock.now_mono() * 1000) + 1,
-            source="robinhood",
-            label="LIVE",
-            receipt_time=now,
-        )
-        self.engine.ingest(snap)
+                found.extend(parse_instruments(raw))
+        self._instruments = found
+        self._instruments_at = now_mono
+        self._instrument_expiration = expiration
+        return found

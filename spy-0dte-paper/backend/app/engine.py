@@ -67,6 +67,12 @@ class Engine:
         self.capture_valid = True
         self.data_sufficient = mode != "live"
         self.feed_connected = mode == "demo"
+        self.auth_reason: str | None = "AUTH_REQUIRED" if mode == "live" else None
+        self.disarm_reasons: list[str] = ["AUTH_REQUIRED"] if mode == "live" else []
+        self.authorize_url: str | None = None
+        self.quote_age_ms: int | None = None
+        self.quotes_flowing = False
+        self.last_underlying: dict | None = None
         self.resume_required = False
         self.halt_reason: str | None = None
         self.backlog = 0
@@ -193,20 +199,33 @@ class Engine:
             raise EngineError("PAUSE_REQUIRED")
         if not self.portfolio.flat():
             raise EngineError("FLAT_REQUIRED")
-        if mode == "live" and not self.data_sufficient:
-            raise EngineError("DATA_INSUFFICIENT")
         self.mode = mode
-        if mode != "live":
+        if mode == "live":
+            self.data_sufficient = False
+            self.quotes_flowing = False
+            self.feed_connected = False
+            if self.auth_reason is None:
+                self.auth_reason = "AUTH_REQUIRED"
+        else:
             self.data_sufficient = True
+            self.auth_reason = None
+            self.disarm_reasons = []
+            self.authorize_url = None
         self._journal("MODE", mode)
         self._persist()
 
     def apply_capability(self, report: dict) -> None:
-        self.data_sufficient = bool(report.get("data_sufficient"))
-        self._journal("CAPABILITY", "benchmark", {"ok": self.data_sufficient, "reasons": report.get("reasons", [])})
-        if not self.data_sufficient and self.mode == "live" and self.run_state == "RUNNING":
+        sufficient = bool(report.get("data_sufficient"))
+        reasons = list(report.get("reasons") or [])
+        changed = sufficient != self.data_sufficient or reasons != self.disarm_reasons
+        self.data_sufficient = sufficient
+        self.disarm_reasons = reasons
+        if changed:
+            self._journal("CAPABILITY", "benchmark", {"ok": sufficient, "reasons": reasons})
+        if not sufficient and self.mode == "live" and self.run_state == "RUNNING":
             self.run_state = "DISARMED"
-        self._persist()
+        if changed:
+            self._persist()
 
     def set_recording_backlog(self, depth: int) -> None:
         self.backlog = depth
@@ -323,15 +342,42 @@ class Engine:
             self.capture_valid = False
             self._fault("STORAGE_FAULT")
 
+    def note_feed(
+        self,
+        *,
+        connected: bool,
+        flowing: bool,
+        reason: str | None,
+        disarm: list[str] | None = None,
+        age_ms: int | None = None,
+        authorize_url: str | None = None,
+    ) -> None:
+        changed = self.auth_reason != reason or self.quotes_flowing != flowing
+        self.feed_connected = connected
+        self.quotes_flowing = flowing
+        self.auth_reason = reason
+        self.disarm_reasons = list(disarm or [])
+        self.quote_age_ms = age_ms
+        if flowing:
+            self.authorize_url = None
+        elif authorize_url is not None:
+            self.authorize_url = authorize_url
+        if changed and reason:
+            self._journal("FEED", reason, {"flowing": flowing, "disarm": self.disarm_reasons})
+
     def _banner(self) -> str:
-        if self.mode == "live" and not self.data_sufficient:
-            base = "DATA INSUFFICIENT — LIVE PAPER DISARMED"
-        elif self.mode == "demo":
+        if self.mode == "demo":
             base = "DEMO — SYNTHETIC DATA — SIMULATED PAPER"
         elif self.mode == "replay":
             base = "REPLAY — RECORDED EVENTS — SIMULATED PAPER"
+        elif not self.quotes_flowing:
+            reason = self.auth_reason or "NO_LIVE_QUOTES"
+            base = f"DATA INSUFFICIENT — LIVE PAPER DISARMED — {reason}"
         else:
             base = "LIVE DATA — SIMULATED PAPER"
+            if not self.data_sufficient:
+                extra = ",".join(self.disarm_reasons) or "DATA_INSUFFICIENT"
+                base += f" — ENTRIES DISARMED ({extra})"
         if self.config.optimistic_touch_enabled:
             base += " — OPTIMISTIC DIAGNOSTIC EXCLUDED FROM VALIDATED RESULTS"
         return base
@@ -1042,7 +1088,17 @@ class Engine:
             "feed_connected": self.feed_connected,
             "entry_block": self._entry_block(now),
             "clock_utc": now.isoformat(),
-            "clock_label": "DEMO SESSION CLOCK — NOT EXCHANGE TIME" if self.mode == "demo" else "ENGINE CLOCK",
+            "clock_label": "DEMO SESSION CLOCK — NOT EXCHANGE TIME" if self.mode == "demo" else "WALL CLOCK",
+            "feed": {
+                "source": "demo" if self.mode == "demo" else ("replay" if self.mode == "replay" else "robinhood"),
+                "quotes_flowing": self.quotes_flowing,
+                "auth_reason": self.auth_reason,
+                "disarm_reasons": list(self.disarm_reasons),
+                "quote_age_ms": self.quote_age_ms,
+                "authorize_url": self.authorize_url,
+                "underlying": self.last_underlying,
+                "profitability_claim": False,
+            },
             "session": {
                 "date": None if session.session_date is None else session.session_date.isoformat(),
                 "closed": session.closed,

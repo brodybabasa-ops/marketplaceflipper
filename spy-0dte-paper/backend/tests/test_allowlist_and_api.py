@@ -15,9 +15,13 @@ from app.robinhood import (
     READ_ONLY_TOOLS,
     AllowlistRejected,
     LivePoller,
+    McpError,
     RobinhoodReadOnlyClient,
     assess_capability,
+    bind_arguments,
+    read_only_schemas,
 )
+from app.robinhood_auth import authorization_url, code_challenge
 from app.storage import Storage
 
 MUTATIONS = [
@@ -48,6 +52,34 @@ def test_mutations_never_reach_the_network():
     for name in MUTATIONS:
         asyncio.run(_reject(name))
     asyncio.run(client.aclose())
+
+
+def test_schema_discovery_drops_order_tools_and_the_sign_in_url_hides_the_verifier():
+    schemas = read_only_schemas(
+        [
+            {"name": "get_equity_quotes", "inputSchema": {"type": "object", "properties": {"symbols": {}}, "required": ["symbols"]}},
+            {"name": "place_option_order", "inputSchema": {"type": "object", "properties": {"legs": {}}}},
+            {"name": "review_option_order", "inputSchema": {"type": "object"}},
+            {"name": "cancel_option_order", "inputSchema": {"type": "object"}},
+            {"name": "exercise_option", "inputSchema": {"type": "object"}},
+        ]
+    )
+    assert set(schemas) == {"get_equity_quotes"}
+    assert bind_arguments(schemas["get_equity_quotes"], {"symbols": ["SPY"]}) == {"symbols": ["SPY"]}
+    with pytest.raises(McpError):
+        bind_arguments(schemas["get_equity_quotes"], {"symbols": ["SPY"], "side": "buy"})
+    verifier = "local-verifier-not-for-the-browser"
+    url = authorization_url(
+        endpoint="https://robinhood.com/oauth",
+        client_id="client",
+        redirect_uri="http://127.0.0.1:9/callback",
+        state="state",
+        challenge=code_challenge(verifier),
+        resource="https://agent.robinhood.com/mcp/trading",
+    )
+    assert "code_challenge_method=S256" in url
+    assert verifier not in url
+    assert "place_" not in url
 
 
 def test_poller_tools_are_the_read_allowlist():

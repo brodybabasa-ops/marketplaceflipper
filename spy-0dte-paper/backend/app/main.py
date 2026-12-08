@@ -13,13 +13,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from app.clocks import DemoClock
+from app.clocks import DemoClock, WallClock
 from app.config import StrategyConfig, default_config
 from app.demo_feed import DemoFeed, anchor_utc
 from app.engine import Engine, EngineError
 from app.research import ReplayRejected, play_events, run_reference_bundle
 from app.research import _engine as throwaway_engine
-from app.robinhood import RobinhoodReadOnlyClient
+from app.robinhood import CredentialsMissing, LivePoller, McpError, RateLimited, RobinhoodReadOnlyClient
+from app.robinhood_auth import LocalClientAuth
 from app.storage import Storage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,13 +67,24 @@ def create_app(*, engine: Engine | None = None, background: bool = False, token:
         db = os.environ.get("SPY_PAPER_DB", str(DATA / "paper.db"))
         if not os.path.isabs(db):
             db = str(ROOT / db)
+        preferred = os.environ.get("SPY_PAPER_MODE", "live")
+        mode = "demo" if preferred == "demo" else "live"
+        storage = Storage(db)
         engine = Engine(
             config=default_config(),
-            clock=DemoClock(anchor_utc()),
-            storage=Storage(db),
-            mode="demo",
+            clock=DemoClock(anchor_utc()) if mode == "demo" else WallClock(),
+            storage=storage,
+            mode=mode,
         )
-        engine.restore()
+        saved = storage.load_engine_state()
+        if mode == "demo" or (saved and saved.get("mode") == "live"):
+            engine.restore()
+        if mode == "live":
+            engine.mode = "live"
+            engine.data_sufficient = False
+            engine.feed_connected = False
+            engine.quotes_flowing = False
+            engine.auth_reason = "AUTH_REQUIRED"
         background = True
         _write_token(session)
     app = FastAPI(title="SPY 0DTE paper", docs_url=None, redoc_url=None)
@@ -81,6 +93,7 @@ def create_app(*, engine: Engine | None = None, background: bool = False, token:
     app.state.background = background
     app.state.sockets = set()
     app.state.rh = RobinhoodReadOnlyClient()
+    app.state.auth = LocalClientAuth(DATA / "robinhood-oauth.json")
     app.state.tasks = []
     app.add_middleware(
         CORSMiddleware,
@@ -219,6 +232,25 @@ def create_app(*, engine: Engine | None = None, background: bool = False, token:
         authorized(request)
         return act(lambda: app.state.engine.set_mode(mode))
 
+    @app.post("/api/live/authorize")
+    async def authorize(request: Request):
+        authorized(request)
+        url = await app.state.auth.begin()
+        engine = app.state.engine
+        engine.note_feed(
+            connected=False,
+            flowing=False,
+            reason=app.state.auth.reason or "AUTH_REQUIRED",
+            authorize_url=url,
+        )
+        return {
+            "status": app.state.auth.status,
+            "reason": app.state.auth.reason,
+            "authorize_url": url,
+            "banner": engine._banner(),
+            "profitability_claim": False,
+        }
+
     @app.post("/api/live/benchmark")
     async def benchmark(request: Request):
         authorized(request)
@@ -285,7 +317,7 @@ def create_app(*, engine: Engine | None = None, background: bool = False, token:
         if not app.state.background:
             return
         app.state.tasks = [
-            asyncio.create_task(_demo_loop(app)),
+            asyncio.create_task(_feed_loop(app)),
             asyncio.create_task(_timer_loop(app)),
             asyncio.create_task(_broadcast_loop(app)),
         ]
@@ -299,13 +331,73 @@ def create_app(*, engine: Engine | None = None, background: bool = False, token:
     return app
 
 
-async def _demo_loop(app: FastAPI) -> None:
-    feed = DemoFeed()
+async def _feed_loop(app: FastAPI) -> None:
+    demo = DemoFeed()
+    poller = LivePoller(app.state.rh, app.state.engine)
     while True:
         engine = app.state.engine
         if engine.mode == "demo" and engine.machine != "FAULT":
-            engine.ingest(feed.build(engine.clock.now_utc()))
-        await asyncio.sleep(0.25)
+            engine.ingest(demo.build(engine.clock.now_utc()))
+            await asyncio.sleep(0.25)
+            continue
+        if engine.mode == "live" and engine.machine != "FAULT":
+            await _live_once(app, poller)
+            await asyncio.sleep(poller.interval)
+            continue
+        await asyncio.sleep(0.5)
+
+
+async def _live_once(app: FastAPI, poller: LivePoller) -> None:
+    engine = app.state.engine
+    auth = app.state.auth
+    client = app.state.rh
+    token = await auth.current_token()
+    if not token:
+        if auth.status == "idle":
+            try:
+                await auth.begin()
+            except Exception:
+                auth.status = "error"
+                auth.reason = "AUTH_REQUIRED"
+        client.token = None
+        engine.note_feed(
+            connected=False,
+            flowing=False,
+            reason=auth.reason or "AUTH_REQUIRED",
+            authorize_url=auth.authorize_url,
+        )
+        poller.interval = 2.0
+        return
+    client.token = token
+    was_flowing = engine.quotes_flowing
+    try:
+        await poller.poll_once()
+        poller.interval = 1.0
+    except CredentialsMissing:
+        client.token = None
+        client.schemas = {}
+        client._ready = False
+        engine.note_feed(connected=False, flowing=False, reason="AUTH_REQUIRED", authorize_url=auth.authorize_url)
+    except RateLimited:
+        poller.interval = min(max(poller.interval * 2, 2.0), 30.0)
+        engine.note_feed(connected=engine.feed_connected, flowing=False, reason="RATE_LIMITED", age_ms=engine.quote_age_ms)
+    except McpError as exc:
+        poller.interval = min(max(poller.interval * 2, 2.0), 30.0)
+        text = str(exc)
+        if text.startswith("schema"):
+            reason = "SCHEMA_INCOMPLETE"
+        elif text.startswith("http_"):
+            reason = "FEED_" + text.upper()
+        else:
+            reason = "FEED_ERROR"
+        engine.note_feed(connected=False, flowing=False, reason=reason)
+        if was_flowing:
+            engine.on_feed_disconnect()
+    except Exception:
+        poller.interval = min(max(poller.interval * 2, 2.0), 30.0)
+        engine.note_feed(connected=False, flowing=False, reason="FEED_ERROR")
+        if was_flowing:
+            engine.on_feed_disconnect()
 
 
 async def _timer_loop(app: FastAPI) -> None:

@@ -60,9 +60,11 @@ Copy `.env.example` to `.env` if you want a data token. Leave `ROBINHOOD_MCP_TOK
 
 Robinhood is read-only. The official endpoint is https://agent.robinhood.com/mcp/trading . Onboarding and the trading-agent boundary are described at https://robinhood.com/us/en/support/articles/onboarding-an-external-agent/ and https://robinhood.com/us/en/support/articles/trading-with-your-agent/ .
 
-The process allowlist is `get_equity_quotes`, `get_option_chains`, `get_option_instruments`, and `get_option_quotes`. `get_equity_price_book` and `get_equity_historicals` may be called and a failure there is not fatal. Place, review, cancel, exercise, and transfer names are rejected before any HTTP call. The token is read from `ROBINHOOD_MCP_TOKEN` or, on Windows only, an optional Credential Manager entry (`keyring` is not a required dependency). It is never sent to the browser, written to logs, or committed.
+The process allowlist is `get_equity_quotes`, `get_option_chains`, `get_option_instruments`, and `get_option_quotes`. Schemas come from `tools/list` at runtime. A call is refused if the discovered schema does not name those arguments. `get_equity_price_book` and `get_equity_historicals` may be called and a failure there is not fatal. Place, review, cancel, exercise, and transfer names are rejected before any HTTP call.
 
-Without a token, or when the capability check fails (closed session, stale quotes, missing sizes or timestamps, a non-100 multiplier), live-data paper stays disarmed. Demo and replay still run.
+The desktop process starts in live mode. With no `ROBINHOOD_MCP_TOKEN`, it uses Robinhood's published localhost OAuth flow: dynamic client registration, PKCE S256, and a 127.0.0.1 callback. The banner stays `DATA INSUFFICIENT — LIVE PAPER DISARMED — AUTH_REQUIRED` (or `AUTH_WAITING` while the sign-in page is open) until that finishes. Tokens are stored in `data/robinhood-oauth.json` with mode 0600 and are not sent to the browser or the logs. On Windows, an optional Credential Manager entry is still checked when the env token is unset (`keyring` is not a required dependency).
+
+When real quotes arrive, the banner is `LIVE DATA — SIMULATED PAPER`. Entries stay disarmed when the session is closed, quotes are stale, or the capability check fails, and the banner names that reason. The synthetic feed runs only after an explicit switch to demo mode (`SPY_PAPER_MODE=demo` or the demo control). It is not the default.
 
 ## Session clock
 

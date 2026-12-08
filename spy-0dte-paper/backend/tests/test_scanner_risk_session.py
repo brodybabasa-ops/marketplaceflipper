@@ -324,6 +324,7 @@ def test_config_edit_requires_pause_and_live_mode_stays_disarmed():
         live.arm()
     assert blocked.value.code == "DATA_INSUFFICIENT"
     assert "DATA INSUFFICIENT" in live._banner()
+    assert "AUTH_REQUIRED" in live._banner()
 
 
 def test_capture_backlog_pauses_entries():

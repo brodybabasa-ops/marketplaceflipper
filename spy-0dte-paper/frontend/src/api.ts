@@ -10,6 +10,16 @@ export type Snapshot = {
   data_sufficient: boolean;
   feed_connected: boolean;
   entry_block: string | null;
+  feed?: {
+    source: string;
+    quotes_flowing: boolean;
+    auth_reason: string | null;
+    disarm_reasons: string[];
+    quote_age_ms: number | null;
+    authorize_url: string | null;
+    underlying: { bid_ticks: number; ask_ticks: number; age_ms: number | null; source_time: string | null } | null;
+    profitability_claim: boolean;
+  };
   clock_utc: string;
   clock_label: string;
   session: {
@@ -74,6 +84,14 @@ export function loadSnapshot(): Promise<Snapshot> {
 
 export function control(action: string): Promise<Snapshot> {
   return request<Snapshot>(`/api/control/${action}`, { method: "POST" });
+}
+
+export function setMode(mode: string): Promise<Snapshot> {
+  return request<Snapshot>(`/api/mode/${mode}`, { method: "POST" });
+}
+
+export function startSignIn(): Promise<{ authorize_url: string | null; reason: string | null; status: string }> {
+  return request("/api/live/authorize", { method: "POST" });
 }
 
 export function saveConfig(config: Record<string, unknown>): Promise<Snapshot> {
