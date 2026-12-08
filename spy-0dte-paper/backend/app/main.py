@@ -50,6 +50,15 @@ def _origins() -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _read_token() -> str | None:
+    path = DATA / "session.token"
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    return text or None
+
+
 def _write_token(token: str) -> None:
     DATA.mkdir(parents=True, exist_ok=True)
     path = DATA / "session.token"
@@ -62,7 +71,8 @@ def _write_token(token: str) -> None:
 
 def create_app(*, engine: Engine | None = None, background: bool = False, token: str | None = None) -> FastAPI:
     load_env_file()
-    session = token or secrets.token_urlsafe(32)
+    # Reuse the localhost session so a process restart does not 401 the open desktop.
+    session = token or _read_token() or secrets.token_urlsafe(32)
     if engine is None:
         db = os.environ.get("SPY_PAPER_DB", str(DATA / "paper.db"))
         if not os.path.isabs(db):

@@ -1109,7 +1109,8 @@ class Engine:
                 "flatten_at": None if session.flatten_at is None else session.flatten_at.isoformat(),
             },
             "performance": self.performance_view(),
-            "scanner": [d.as_dict() for d in self.last_decisions[:40]],
+            # Eleven strikes inside ±$5 make 55 call pairs and 55 put pairs.
+            "scanner": [d.as_dict() for d in self.last_decisions[:120]],
             "shadow": self.last_shadow,
             "orders": [] if working is None else [_order_dict(working)],
             "recent_orders": [_order_dict(o) for o in self.portfolio.orders[-20:]],

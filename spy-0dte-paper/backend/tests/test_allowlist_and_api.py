@@ -19,6 +19,8 @@ from app.robinhood import (
     RobinhoodReadOnlyClient,
     assess_capability,
     bind_arguments,
+    instrument_lookup_args,
+    parse_instruments,
     read_only_schemas,
 )
 from app.robinhood_auth import authorization_url, code_challenge
@@ -80,6 +82,38 @@ def test_schema_discovery_drops_order_tools_and_the_sign_in_url_hides_the_verifi
     assert "code_challenge_method=S256" in url
     assert verifier not in url
     assert "place_" not in url
+
+
+def test_instrument_lookup_filters_tradability_on_the_response():
+    args = instrument_lookup_args(chain_id="chain", expiration="2026-12-08", strike="720.0000", right="call")
+    assert "tradability" not in args
+    assert args["state"] == "active"
+    assert args["expiration_dates"] == "2026-12-08"
+    kept = parse_instruments(
+        {
+            "instruments": [
+                {
+                    "id": "keep",
+                    "state": "active",
+                    "tradability": "tradable",
+                    "trade_value_multiplier": "100.0000",
+                    "type": "call",
+                    "expiration_date": "2026-12-08",
+                    "strike_price": "720.0000",
+                },
+                {
+                    "id": "drop",
+                    "state": "active",
+                    "tradability": "untradable",
+                    "trade_value_multiplier": "100.0000",
+                    "type": "put",
+                    "expiration_date": "2026-12-08",
+                    "strike_price": "721.0000",
+                },
+            ]
+        }
+    )
+    assert [row["id"] for row in kept] == ["keep"]
 
 
 def test_poller_tools_are_the_read_allowlist():

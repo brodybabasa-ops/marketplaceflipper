@@ -178,6 +178,27 @@ def parse_chain(payload: Any) -> dict:
     }
 
 
+def instrument_lookup_args(
+    *,
+    chain_id: str,
+    expiration: str,
+    strike: str | None = None,
+    right: str | None = None,
+) -> dict:
+    """Arguments for get_option_instruments.
+
+    The tradability query parameter returns an empty book even when the
+    contract's own tradability field is tradable. Filter that field on the
+    response instead.
+    """
+    args = {"chain_id": chain_id, "expiration_dates": expiration, "state": "active"}
+    if strike is not None:
+        args["strike_price"] = strike
+    if right is not None:
+        args["type"] = right
+    return args
+
+
 def parse_instruments(payload: Any) -> list[dict]:
     body = unwrap(payload)
     rows = []
@@ -413,12 +434,10 @@ class RobinhoodReadOnlyClient:
             chain = parse_chain(chain_raw)
             inst_raw = await self.call(
                 "get_option_instruments",
-                {
-                    "chain_id": chain["id"],
-                    "expiration_dates": equity["receipt_time"].date().isoformat(),
-                    "state": "active",
-                    "tradability": "tradable",
-                },
+                instrument_lookup_args(
+                    chain_id=chain["id"],
+                    expiration=equity["receipt_time"].date().isoformat(),
+                ),
             )
             called.append("get_option_instruments")
             instruments = parse_instruments(inst_raw)[:4]
@@ -590,6 +609,25 @@ class LivePoller:
         if equity["source_time"] is None:
             self.engine.note_feed(connected=False, flowing=False, reason="MISSING_TIMESTAMP", age_ms=age)
             return
+        try:
+            fresh_now = self.engine.clock.now_utc()
+            fresh = parse_equity_quote(
+                await self.client.call("get_equity_quotes", {"symbols": ["SPY"]}),
+                fresh_now,
+            )
+            if fresh.get("source_time") is not None:
+                equity = fresh
+                now = fresh_now
+                age = age_ms(equity["source_time"], equity["receipt_time"], now)
+                self.engine.last_underlying = {
+                    "symbol": "SPY",
+                    "bid_ticks": equity["bid_ticks"],
+                    "ask_ticks": equity["ask_ticks"],
+                    "source_time": equity["source_time"].isoformat(),
+                    "age_ms": age,
+                }
+        except (McpError, RateLimited, CredentialsMissing):
+            pass
         self._generation += 1
         snap = MarketSnapshot(
             underlying=UnderlyingQuote(
@@ -645,14 +683,12 @@ class LivePoller:
             for right in ("call", "put"):
                 raw = await self.client.call(
                     "get_option_instruments",
-                    {
-                        "chain_id": chain["id"],
-                        "expiration_dates": expiration,
-                        "strike_price": f"{strike}.0000",
-                        "type": right,
-                        "state": "active",
-                        "tradability": "tradable",
-                    },
+                    instrument_lookup_args(
+                        chain_id=chain["id"],
+                        expiration=expiration,
+                        strike=f"{strike}.0000",
+                        right=right,
+                    ),
                 )
                 found.extend(parse_instruments(raw))
         self._instruments = found
